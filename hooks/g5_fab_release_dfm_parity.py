@@ -131,6 +131,10 @@ class FabReleaseDFMReport(BaseModel):
     findings: list[FabReleaseDFMFinding] = Field(default_factory=list)
 
 
+def _all_finite(*values: float) -> bool:
+    return all(math.isfinite(v) for v in values)
+
+
 def _box_intersects(
     a: tuple[float, float, float, float],
     b: tuple[float, float, float, float],
@@ -196,21 +200,19 @@ def run_g5_fab_release_dfm_parity(
     # 2. Unauthorized Via-in-SMD-Pad (VIPPO discipline)
     if pads and vias:
         checks_evaluated += 1
+        valid_vias: list[Via] = []
+        for v in vias:
+            if _all_finite(v.x_mm, v.y_mm):
+                valid_vias.append(v)
+            else:
+                has_invalid = True
         for pad in pads:
-            if not (
-                math.isfinite(pad.x_min_mm)
-                and math.isfinite(pad.y_min_mm)
-                and math.isfinite(pad.x_max_mm)
-                and math.isfinite(pad.y_max_mm)
-            ):
+            if not _all_finite(pad.x_min_mm, pad.y_min_mm, pad.x_max_mm, pad.y_max_mm):
                 has_invalid = True
                 continue
             if not pad.is_masked_smd or pad.is_tht or pad.is_authorized_vippo:
                 continue
-            for v in vias:
-                if not (math.isfinite(v.x_mm) and math.isfinite(v.y_mm)):
-                    has_invalid = True
-                    continue
+            for v in valid_vias:
                 if pad.x_min_mm <= v.x_mm <= pad.x_max_mm and pad.y_min_mm <= v.y_mm <= pad.y_max_mm:
                     findings.append(
                         FabReleaseDFMFinding(
@@ -230,30 +232,36 @@ def run_g5_fab_release_dfm_parity(
     # 3. Thermal Exposed-Pad Stencil Window-Pane Ratio (45% - 65%)
     if ep_stencils:
         checks_evaluated += 1
-    for ep in ep_stencils or []:
-        if not (math.isfinite(ep.ep_copper_area_mm2) and math.isfinite(ep.paste_aperture_area_mm2)):
+        if not _all_finite(ep_paste_min_pct, ep_paste_max_pct):
             has_invalid = True
-            continue
-        ratio_pct = 100.0 * ep.paste_aperture_area_mm2 / ep.ep_copper_area_mm2
-        if not (ep_paste_min_pct <= ratio_pct <= ep_paste_max_pct):
-            findings.append(
-                FabReleaseDFMFinding(
-                    code="EP_PASTE_COVERAGE_OUT_OF_RANGE",
-                    board_id=board_id,
-                    subject=ep.refdes,
-                    metric_value=round(ratio_pct, 2),
-                    threshold=ep_paste_max_pct if ratio_pct > ep_paste_max_pct else ep_paste_min_pct,
-                    message=(
-                        f"[{board_id}] {ep.refdes} EP solder paste coverage is {ratio_pct:.1f}% "
-                        f"(allowed window-pane range: {ep_paste_min_pct:.0f}%..{ep_paste_max_pct:.0f}%)."
-                    ),
-                )
-            )
+        else:
+            for ep in ep_stencils:
+                if not _all_finite(ep.ep_copper_area_mm2, ep.paste_aperture_area_mm2):
+                    has_invalid = True
+                    continue
+                ratio_pct = 100.0 * ep.paste_aperture_area_mm2 / ep.ep_copper_area_mm2
+                if not math.isfinite(ratio_pct):
+                    has_invalid = True
+                    continue
+                if not (ep_paste_min_pct <= ratio_pct <= ep_paste_max_pct):
+                    findings.append(
+                        FabReleaseDFMFinding(
+                            code="EP_PASTE_COVERAGE_OUT_OF_RANGE",
+                            board_id=board_id,
+                            subject=ep.refdes,
+                            metric_value=round(ratio_pct, 2),
+                            threshold=ep_paste_max_pct if ratio_pct > ep_paste_max_pct else ep_paste_min_pct,
+                            message=(
+                                f"[{board_id}] {ep.refdes} EP solder paste coverage is {ratio_pct:.1f}% "
+                                f"(allowed window-pane range: {ep_paste_min_pct:.0f}%..{ep_paste_max_pct:.0f}%)."
+                            ),
+                        )
+                    )
 
     # 4. Gerber Job vs Declared Stackup Thickness Reconciliation
     if declared_thickness_mm is not None and gerber_job_thickness_mm is not None:
         checks_evaluated += 1
-        if not (math.isfinite(declared_thickness_mm) and math.isfinite(gerber_job_thickness_mm)):
+        if not _all_finite(declared_thickness_mm, gerber_job_thickness_mm, thickness_tol_mm):
             has_invalid = True
         else:
             delta = abs(gerber_job_thickness_mm - declared_thickness_mm)
@@ -280,6 +288,9 @@ def run_g5_fab_release_dfm_parity(
             has_invalid = True
             continue
         total_uf = round(sum(reg.connected_caps_uf.values()), 3)
+        if not math.isfinite(total_uf):
+            has_invalid = True
+            continue
         if total_uf > reg.datasheet_max_uf:
             findings.append(
                 FabReleaseDFMFinding(
@@ -298,45 +309,66 @@ def run_g5_fab_release_dfm_parity(
     # 6. Connector Swept Plug-Mating Corridor Collision Check
     if connectors:
         checks_evaluated += 1
-    for conn in connectors or []:
-        sweep = _connector_sweep_box(conn)
+        valid_mounting_holes: list[MountingHoleKeepout] = []
         for mh in mounting_holes or []:
-            r = mh.screw_head_radius_mm
-            if _box_intersects(sweep, (mh.x_mm - r, mh.y_mm - r, mh.x_mm + r, mh.y_mm + r)):
-                findings.append(
-                    FabReleaseDFMFinding(
-                        code="CONNECTOR_MATING_COLLISION",
-                        board_id=board_id,
-                        subject=f"{conn.refdes}->{mh.refdes}",
-                        metric_value=conn.plug_sweep_mm,
-                        threshold=0.0,
-                        message=(
-                            f"[{board_id}] Connector {conn.refdes} ({conn.side}, exit {conn.exit_direction}) "
-                            f"mating corridor collides with mounting-hole screw head {mh.refdes}."
-                        ),
-                    )
-                )
-        hit_refs: set[str] = set()
+            if _all_finite(mh.x_mm, mh.y_mm, mh.screw_head_radius_mm):
+                valid_mounting_holes.append(mh)
+            else:
+                has_invalid = True
+        valid_pads_for_conn: list[PadBox] = []
         for pad in pads or []:
-            if pad.refdes == conn.refdes or pad.refdes in hit_refs:
+            if _all_finite(pad.x_min_mm, pad.y_min_mm, pad.x_max_mm, pad.y_max_mm):
+                valid_pads_for_conn.append(pad)
+            else:
+                has_invalid = True
+        for conn in connectors:
+            if not _all_finite(
+                conn.open_face_x_min_mm,
+                conn.open_face_y_min_mm,
+                conn.open_face_x_max_mm,
+                conn.open_face_y_max_mm,
+                conn.plug_sweep_mm,
+            ):
+                has_invalid = True
                 continue
-            if not (pad.is_tht or pad.layer == conn.side):
-                continue
-            if _box_intersects(sweep, (pad.x_min_mm, pad.y_min_mm, pad.x_max_mm, pad.y_max_mm)):
-                hit_refs.add(pad.refdes)
-                findings.append(
-                    FabReleaseDFMFinding(
-                        code="CONNECTOR_MATING_COLLISION",
-                        board_id=board_id,
-                        subject=f"{conn.refdes}->{pad.refdes}",
-                        metric_value=conn.plug_sweep_mm,
-                        threshold=0.0,
-                        message=(
-                            f"[{board_id}] Connector {conn.refdes} ({conn.side}, exit {conn.exit_direction}) "
-                            f"mating corridor collides with {'THT pin' if pad.is_tht else 'same-side pad'} of {pad.refdes}."
-                        ),
+            sweep = _connector_sweep_box(conn)
+            for mh in valid_mounting_holes:
+                r = mh.screw_head_radius_mm
+                if _box_intersects(sweep, (mh.x_mm - r, mh.y_mm - r, mh.x_mm + r, mh.y_mm + r)):
+                    findings.append(
+                        FabReleaseDFMFinding(
+                            code="CONNECTOR_MATING_COLLISION",
+                            board_id=board_id,
+                            subject=f"{conn.refdes}->{mh.refdes}",
+                            metric_value=conn.plug_sweep_mm,
+                            threshold=0.0,
+                            message=(
+                                f"[{board_id}] Connector {conn.refdes} ({conn.side}, exit {conn.exit_direction}) "
+                                f"mating corridor collides with mounting-hole screw head {mh.refdes}."
+                            ),
+                        )
                     )
-                )
+            hit_refs: set[str] = set()
+            for pad in valid_pads_for_conn:
+                if pad.refdes == conn.refdes or pad.refdes in hit_refs:
+                    continue
+                if not (pad.is_tht or pad.layer == conn.side):
+                    continue
+                if _box_intersects(sweep, (pad.x_min_mm, pad.y_min_mm, pad.x_max_mm, pad.y_max_mm)):
+                    hit_refs.add(pad.refdes)
+                    findings.append(
+                        FabReleaseDFMFinding(
+                            code="CONNECTOR_MATING_COLLISION",
+                            board_id=board_id,
+                            subject=f"{conn.refdes}->{pad.refdes}",
+                            metric_value=conn.plug_sweep_mm,
+                            threshold=0.0,
+                            message=(
+                                f"[{board_id}] Connector {conn.refdes} ({conn.side}, exit {conn.exit_direction}) "
+                                f"mating corridor collides with {'THT pin' if pad.is_tht else 'same-side pad'} of {pad.refdes}."
+                            ),
+                        )
+                    )
 
     # 7. G5.5 Production EDA (KiCad) ODB++ -> Open-Source EM Round-Trip Closure
     if odb_em_roundtrip is not None:
@@ -424,7 +456,7 @@ def run_g5_fab_release_dfm_parity(
     if power_derating_checks:
         checks_evaluated += 1
     for pc in power_derating_checks or []:
-        if not (math.isfinite(pc.dissipated_w) and math.isfinite(pc.rated_w)):
+        if not _all_finite(pc.dissipated_w, pc.rated_w, pc.max_derating_ratio):
             has_invalid = True
             continue
         limit_w = pc.rated_w * pc.max_derating_ratio

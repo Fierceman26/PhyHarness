@@ -10,8 +10,10 @@ from __future__ import annotations
 import unittest
 
 from hooks import (
+    ComponentPowerDeratingCheck,
     ConnectorMatingSpec,
     MountingHoleKeepout,
+    ODBEMRoundTripSpec,
     PadBox,
     RegulatorCoutSpec,
     ThermalEPStencilCheck,
@@ -19,6 +21,7 @@ from hooks import (
     run_post_layout_pathology_scan,
 )
 from schemas.hardware_ir import PCBGeometry, PlaneZone, TraceSegment, Via
+from schemas.verification import VerificationStatus
 
 
 class TestFabReleaseDFMParity(unittest.TestCase):
@@ -159,6 +162,187 @@ class TestFabReleaseDFMParity(unittest.TestCase):
         )
         self.assertTrue(rep_ok.passed)
         self.assertEqual(rep_ok.findings, [])
+
+    def test_g5_rejects_non_finite_floats_across_all_gates(self) -> None:
+        clean_pad = PadBox(refdes="R1", pad_number="1", x_min_mm=0.0, y_min_mm=0.0, x_max_mm=1.0, y_max_mm=1.0)
+        vippo_pad = PadBox(
+            refdes="U1",
+            pad_number="A1",
+            x_min_mm=0.0,
+            y_min_mm=0.0,
+            x_max_mm=1.0,
+            y_max_mm=1.0,
+            is_authorized_vippo=True,
+        )
+        clean_via = Via(net_name="N1", x_mm=5.0, y_mm=5.0, drill_mm=0.2, pad_mm=0.4)
+        hit_via = Via(net_name="N1", x_mm=0.5, y_mm=0.5, drill_mm=0.2, pad_mm=0.4)
+        clean_conn = ConnectorMatingSpec(
+            refdes="J1",
+            side="F.Cu",
+            open_face_x_min_mm=0.0,
+            open_face_y_min_mm=0.0,
+            open_face_x_max_mm=5.0,
+            open_face_y_max_mm=5.0,
+            exit_direction="+X",
+            plug_sweep_mm=6.0,
+        )
+        clean_mh = MountingHoleKeepout(refdes="H1", x_mm=50.0, y_mm=50.0, screw_head_radius_mm=2.5)
+        clean_ep = ThermalEPStencilCheck(refdes="U3", ep_copper_area_mm2=10.0, paste_aperture_area_mm2=5.5)
+
+        for bad_val in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(bad_val=bad_val):
+                # Gate 2: pad coordinates and via coordinates (including VIPPO-only pads & post-hit vias)
+                cases_g2 = [
+                    dict(
+                        pads=[PadBox(refdes="R1", pad_number="1", x_min_mm=bad_val, y_min_mm=0.0, x_max_mm=1.0, y_max_mm=1.0)],
+                        vias=[clean_via],
+                    ),
+                    dict(
+                        pads=[clean_pad],
+                        vias=[Via(net_name="N1", x_mm=bad_val, y_mm=0.5, drill_mm=0.2, pad_mm=0.4)],
+                    ),
+                    dict(
+                        pads=[vippo_pad],
+                        vias=[Via(net_name="N1", x_mm=bad_val, y_mm=0.5, drill_mm=0.2, pad_mm=0.4)],
+                    ),
+                    dict(
+                        pads=[clean_pad],
+                        vias=[hit_via, Via(net_name="N2", x_mm=bad_val, y_mm=0.5, drill_mm=0.2, pad_mm=0.4)],
+                    ),
+                ]
+                for kwargs in cases_g2:
+                    rep = run_g5_fab_release_dfm_parity("G2_BAD", **kwargs)
+                    self.assertFalse(rep.passed)
+                    self.assertEqual(rep.status, VerificationStatus.INVALID)
+
+                # Gate 3: EP stencil thresholds
+                for kwargs in (
+                    dict(ep_stencils=[clean_ep], ep_paste_min_pct=bad_val),
+                    dict(ep_stencils=[clean_ep], ep_paste_max_pct=bad_val),
+                ):
+                    rep = run_g5_fab_release_dfm_parity("G3_BAD", **kwargs)
+                    self.assertFalse(rep.passed)
+                    self.assertEqual(rep.status, VerificationStatus.INVALID)
+                    self.assertEqual(rep.findings, [])
+
+                # Gate 4: stackup thickness and tolerance
+                for kwargs in (
+                    dict(declared_thickness_mm=bad_val, gerber_job_thickness_mm=1.0),
+                    dict(declared_thickness_mm=1.0, gerber_job_thickness_mm=bad_val),
+                    dict(declared_thickness_mm=1.0, gerber_job_thickness_mm=2.0, thickness_tol_mm=bad_val),
+                ):
+                    rep = run_g5_fab_release_dfm_parity("G4_BAD", **kwargs)
+                    self.assertFalse(rep.passed)
+                    self.assertEqual(rep.status, VerificationStatus.INVALID)
+                    self.assertEqual(rep.findings, [])
+
+                # Gate 5: regulator cap values
+                rep_g5 = run_g5_fab_release_dfm_parity(
+                    "G5_BAD",
+                    regulator_cout_specs=[
+                        RegulatorCoutSpec(
+                            regulator_ref="U6",
+                            rail_label="1V0",
+                            datasheet_max_uf=100.0,
+                            connected_caps_uf={"C1": bad_val},
+                        )
+                    ],
+                )
+                self.assertFalse(rep_g5.passed)
+                self.assertEqual(rep_g5.status, VerificationStatus.INVALID)
+
+                # Gate 6: connector, mounting hole, and pad coordinates (without spurious collision findings)
+                cases_g6 = [
+                    dict(
+                        connectors=[
+                            ConnectorMatingSpec(
+                                refdes="J1",
+                                side="F.Cu",
+                                open_face_x_min_mm=bad_val,
+                                open_face_y_min_mm=0.0,
+                                open_face_x_max_mm=5.0,
+                                open_face_y_max_mm=5.0,
+                                exit_direction="+X",
+                            )
+                        ],
+                        mounting_holes=[clean_mh],
+                    ),
+                    dict(
+                        connectors=[clean_conn],
+                        mounting_holes=[MountingHoleKeepout(refdes="H1", x_mm=bad_val, y_mm=0.0)],
+                    ),
+                    dict(
+                        connectors=[clean_conn],
+                        pads=[PadBox(refdes="R1", pad_number="1", x_min_mm=bad_val, y_min_mm=0.0, x_max_mm=1.0, y_max_mm=1.0)],
+                    ),
+                ]
+                for kwargs in cases_g6:
+                    rep = run_g5_fab_release_dfm_parity("G6_BAD", **kwargs)
+                    self.assertFalse(rep.passed)
+                    self.assertEqual(rep.status, VerificationStatus.INVALID)
+                    self.assertEqual(rep.findings, [])
+
+                # Gate 7: ODB++ EM round-trip required and optional metrics
+                for rt_field in (
+                    "max_singular_value",
+                    "max_reciprocity_error",
+                    "measured_hotloop_nh",
+                    "max_hotloop_nh",
+                    "measured_pri_sec_iso_db",
+                    "max_pri_sec_iso_db",
+                ):
+                    rt_kwargs: dict[str, object] = dict(
+                        eda_erc_errors=0,
+                        eda_drc_errors=0,
+                        unconnected_items=0,
+                        schematic_parity_errors=0,
+                        max_singular_value=0.99,
+                        max_reciprocity_error=1e-9,
+                        measured_hotloop_nh=0.8,
+                        max_hotloop_nh=1.5,
+                        measured_pri_sec_iso_db=-70.0,
+                        max_pri_sec_iso_db=-60.0,
+                    )
+                    rt_kwargs[rt_field] = bad_val
+                    rep = run_g5_fab_release_dfm_parity(
+                        "G7_BAD",
+                        odb_em_roundtrip=ODBEMRoundTripSpec(**rt_kwargs),
+                    )
+                    self.assertFalse(rep.passed)
+                    self.assertEqual(rep.status, VerificationStatus.INVALID)
+
+        # Positive-constrained Pydantic fields (gt=0 / ge=0) still allow +inf and must return INVALID
+        for kwargs in (
+            dict(ep_stencils=[ThermalEPStencilCheck(refdes="U3", ep_copper_area_mm2=float("inf"), paste_aperture_area_mm2=5.0)]),
+            dict(
+                connectors=[
+                    ConnectorMatingSpec(
+                        refdes="J1",
+                        side="F.Cu",
+                        open_face_x_min_mm=0.0,
+                        open_face_y_min_mm=0.0,
+                        open_face_x_max_mm=5.0,
+                        open_face_y_max_mm=5.0,
+                        exit_direction="+X",
+                        plug_sweep_mm=float("inf"),
+                    )
+                ],
+                mounting_holes=[clean_mh],
+            ),
+            dict(
+                connectors=[clean_conn],
+                mounting_holes=[MountingHoleKeepout(refdes="H1", x_mm=50.0, y_mm=50.0, screw_head_radius_mm=float("inf"))],
+            ),
+            dict(
+                power_derating_checks=[
+                    ComponentPowerDeratingCheck(refdes="R_SNUB", dissipated_w=float("inf"), rated_w=0.5)
+                ]
+            ),
+        ):
+            rep = run_g5_fab_release_dfm_parity("INF_BAD", **kwargs)
+            self.assertFalse(rep.passed)
+            self.assertEqual(rep.status, VerificationStatus.INVALID)
+            self.assertEqual(rep.findings, [])
 
 
 if __name__ == "__main__":
