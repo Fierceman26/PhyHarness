@@ -9,6 +9,8 @@ that catch defects invisible to conventional EDA DRC:
   4. STACKUP_GERBER_MISMATCH       : Gerber Job finished thickness drifting from declared stackup contract
   5. REGULATOR_COUT_EXCEEDS_LIMIT  : Summed nominal per-phase output capacitance violating datasheet COUT_MAX
   6. CONNECTOR_MATING_COLLISION    : Swept plug mating corridor colliding with THT pins, same-side parts, or screws
+  7. ODB_EM_ROUNDTRIP_FAIL         : Production EDA (KiCad) ODB++ -> open-source EM passivity, hot-loop & isolation gate
+  8. COMPONENT_POWER_OVERSTRESS    : Continuous/pulse power derating guard (e.g. dual parallel snubber resistors)
 """
 
 from __future__ import annotations
@@ -166,7 +168,7 @@ def run_g5_fab_release_dfm_parity(
     odb_em_roundtrip: ODBEMRoundTripSpec | None = None,
     power_derating_checks: list[ComponentPowerDeratingCheck] | None = None,
 ) -> FabReleaseDFMReport:
-    """Run all 6 deterministic fab-release PCBA, DFM, electrical-limit & mechanical-mating gates."""
+    """Run all 8 deterministic fab-release PCBA, DFM, electrical-limit, mechanical & EM round-trip gates."""
     findings: list[FabReleaseDFMFinding] = []
     checks_evaluated = 0
     has_invalid = False
@@ -195,9 +197,20 @@ def run_g5_fab_release_dfm_parity(
     if pads and vias:
         checks_evaluated += 1
         for pad in pads:
+            if not (
+                math.isfinite(pad.x_min_mm)
+                and math.isfinite(pad.y_min_mm)
+                and math.isfinite(pad.x_max_mm)
+                and math.isfinite(pad.y_max_mm)
+            ):
+                has_invalid = True
+                continue
             if not pad.is_masked_smd or pad.is_tht or pad.is_authorized_vippo:
                 continue
             for v in vias:
+                if not (math.isfinite(v.x_mm) and math.isfinite(v.y_mm)):
+                    has_invalid = True
+                    continue
                 if pad.x_min_mm <= v.x_mm <= pad.x_max_mm and pad.y_min_mm <= v.y_mm <= pad.y_max_mm:
                     findings.append(
                         FabReleaseDFMFinding(
@@ -329,7 +342,21 @@ def run_g5_fab_release_dfm_parity(
     if odb_em_roundtrip is not None:
         checks_evaluated += 1
         rt = odb_em_roundtrip
-        if not (math.isfinite(rt.max_singular_value) and math.isfinite(rt.max_reciprocity_error)):
+        optional_metrics = [
+            v
+            for v in (
+                rt.measured_hotloop_nh,
+                rt.max_hotloop_nh,
+                rt.measured_pri_sec_iso_db,
+                rt.max_pri_sec_iso_db,
+            )
+            if v is not None
+        ]
+        if not (
+            math.isfinite(rt.max_singular_value)
+            and math.isfinite(rt.max_reciprocity_error)
+            and all(math.isfinite(v) for v in optional_metrics)
+        ):
             has_invalid = True
         else:
             eda_errs = rt.eda_erc_errors + rt.eda_drc_errors + rt.unconnected_items + rt.schematic_parity_errors
